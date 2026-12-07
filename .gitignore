@@ -2,3 +2,6 @@
 .env
 .env.*
 *.key
+
+# read-only design reference (no license: do not copy code)
+/bfxfixgw/
