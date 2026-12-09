@@ -36,7 +36,7 @@ pub struct Session<'a> {
     heartbeat: Duration,
 }
 
-pub async fn run(stream: TcpStream, cfg: &Config) -> anyhow::Result<()> {
+pub async fn run(stream: TcpStream, cfg: &Config, _adapter: &crate::hl::Adapter) -> anyhow::Result<()> {
     let (mut reader, writer) = stream.into_split();
     let mut session = Session {
         cfg,
