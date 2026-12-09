@@ -34,6 +34,7 @@ impl Message {
         self.fields.iter().find(|(t, _)| *t == tag).map(|(_, v)| v.as_str())
     }
 
+    #[allow(dead_code)] // used by tests and the handwritten-fix branch
     pub fn msg_type(&self) -> Option<&str> {
         self.get(35)
     }
@@ -75,6 +76,7 @@ pub fn checksum(bytes: &[u8]) -> u8 {
 }
 
 /// Serialise a message, adding 8, 9 and 10.
+#[allow(dead_code)] // QuickFIX encodes on this branch; used by tests
 pub fn encode(msg: &Message) -> Vec<u8> {
     let mut body = Vec::with_capacity(128);
     for (tag, value) in &msg.fields {

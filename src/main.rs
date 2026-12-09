@@ -1,13 +1,15 @@
 mod codec;
+mod fix_app;
 mod hl;
 mod order;
-mod session;
 
-use std::sync::Arc;
-
-use anyhow::{Context, bail};
-use tokio::net::TcpListener;
-use tracing::{info, warn};
+use anyhow::{anyhow, bail, Context};
+use quickfix::{
+    dictionary_item::*, Acceptor, Application, ConnectionHandler, Dictionary, FixSocketServerKind,
+    LogFactory, MemoryMessageStoreFactory, SessionId, SessionSettings, StdLogger,
+};
+use tokio::sync::mpsc;
+use tracing::info;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -23,29 +25,69 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-/// FIX acceptor: one session task per TCP connection, all sharing one HL adapter.
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+/// QuickFIX acceptor settings, built in code (no .cfg file).
+fn build_settings(port: u16, our_id: &str, client_id: &str) -> anyhow::Result<SessionSettings> {
+    let qf = |e| anyhow!("QuickFIX settings: {e:?}");
+    let mut settings = SessionSettings::new();
+    settings
+        .set(
+            None,
+            Dictionary::try_from_items(&[
+                &ConnectionType::Acceptor,
+                &SocketAcceptPort(port),
+                // Always in session.
+                &StartTime("00:00:00"),
+                &EndTime("00:00:00"),
+                // No FIX44.xml shipped: our own code validates 35=D (order.rs).
+                &UseDataDictionary(false),
+                // Sequence numbers start at 1 on every logon (in-memory store, MVP).
+                &ResetOnLogon(true),
+                &ResetOnLogout(true),
+                &ResetOnDisconnect(true),
+            ])
+            .map_err(qf)?,
+        )
+        .map_err(qf)?;
+    settings
+        .set(
+            Some(&SessionId::try_new("FIX.4.4", our_id, client_id, "").map_err(qf)?),
+            Dictionary::try_from_items(&[]).map_err(qf)?,
+        )
+        .map_err(qf)?;
+    Ok(settings)
+}
+
+/// FIX acceptor (QuickFIX) + one tokio worker that sends orders to HL.
 async fn serve() -> anyhow::Result<()> {
-    let addr = std::env::var("FIX_LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:9878".into());
-    let cfg = Arc::new(session::Config {
-        sender_comp_id: std::env::var("FIX_COMP_ID").unwrap_or_else(|_| "HLGW".into()),
-    });
-    let adapter = Arc::new(hl::Adapter::from_env().await?);
+    let port: u16 = env_or("FIX_PORT", "9878").parse().context("FIX_PORT")?;
+    let our_id = env_or("FIX_COMP_ID", "HLGW");
+    let client_id = env_or("FIX_CLIENT_COMP_ID", "CLIENT");
 
-    let listener = TcpListener::bind(&addr).await?;
-    info!("hl-fix-gateway listening on {addr} as {}", cfg.sender_comp_id);
+    let adapter = hl::Adapter::from_env().await?;
+    let (tx, rx) = mpsc::unbounded_channel();
 
-    loop {
-        let (sock, peer) = listener.accept().await?;
-        info!("accepted connection from {peer}");
-        let cfg = Arc::clone(&cfg);
-        let adapter = Arc::clone(&adapter);
-        tokio::spawn(async move {
-            if let Err(e) = session::run(sock, &cfg, &adapter).await {
-                warn!("session {peer} ended: {e:#}");
-            }
-            info!("session {peer} closed");
-        });
+    let settings = build_settings(port, &our_id, &client_id)?;
+    let store = MemoryMessageStoreFactory::new();
+    let log = LogFactory::try_new(&StdLogger::Stdout).map_err(|e| anyhow!("{e:?}"))?;
+    let callbacks = fix_app::GatewayApp::new(tx);
+    let app = Application::try_new(&callbacks).map_err(|e| anyhow!("{e:?}"))?;
+    let mut acceptor =
+        Acceptor::try_new(&settings, &app, &store, &log, FixSocketServerKind::SingleThreaded)
+            .map_err(|e| anyhow!("{e:?}"))?;
+
+    acceptor.start().map_err(|e| anyhow!("acceptor start: {e:?}"))?;
+    info!("hl-fix-gateway (QuickFIX) listening on port {port}: FIX.4.4 {our_id} <- {client_id}");
+
+    tokio::select! {
+        _ = fix_app::order_worker(rx, &adapter) => {}
+        _ = tokio::signal::ctrl_c() => info!("Ctrl-C, shutting down"),
     }
+    acceptor.stop().map_err(|e| anyhow!("acceptor stop: {e:?}"))?;
+    Ok(())
 }
 
 /// Step-4 smoke test, no FIX: `place BTC buy 0.001 45000` sends one GTC limit order.
