@@ -4,6 +4,7 @@
 //! a wrong inbound MsgSeqNum ends the session with a Logout (no resend/gap-fill),
 //! and heartbeats are trivial: we send one every HeartBtInt and answer TestRequest.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -12,7 +13,11 @@ use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedWriteHalf;
 use tracing::{info, warn};
 
+use uuid::Uuid;
+
 use crate::codec::{self, Message};
+use crate::hl::{Adapter, PlaceResult};
+use crate::order::{self, Echo, NewOrder};
 
 pub struct Config {
     /// Our CompID: clients must send it as TargetCompID (56).
@@ -25,8 +30,16 @@ enum Next {
     Disconnect,
 }
 
+/// One row of the per-session order table (ClOrdID -> cloid -> HL oid).
+#[allow(dead_code)] // cloid/oid are kept for cancel and fill handling after the demo
+struct OrderEntry {
+    cloid: Uuid,
+    hl_oid: Option<u64>,
+}
+
 pub struct Session<'a> {
     cfg: &'a Config,
+    adapter: &'a Adapter,
     writer: OwnedWriteHalf,
     /// The client's CompID, learned from its Logon.
     target_comp_id: String,
@@ -34,18 +47,21 @@ pub struct Session<'a> {
     next_out_seq: u64,
     logged_on: bool,
     heartbeat: Duration,
+    orders: HashMap<String, OrderEntry>,
 }
 
-pub async fn run(stream: TcpStream, cfg: &Config, _adapter: &crate::hl::Adapter) -> anyhow::Result<()> {
+pub async fn run(stream: TcpStream, cfg: &Config, adapter: &Adapter) -> anyhow::Result<()> {
     let (mut reader, writer) = stream.into_split();
     let mut session = Session {
         cfg,
+        adapter,
         writer,
         target_comp_id: String::new(),
         next_in_seq: 1,
         next_out_seq: 1,
         logged_on: false,
         heartbeat: Duration::from_secs(30),
+        orders: HashMap::new(),
     };
 
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
@@ -125,9 +141,50 @@ impl Session<'_> {
                 info!("logout from {}", self.target_comp_id);
                 return Ok(Next::Disconnect);
             }
+            "D" => self.on_new_order(&msg).await?,
             other => warn!("ignoring unsupported MsgType {other}"),
         }
         Ok(Next::Continue)
+    }
+
+    /// 35=D -> HL order -> 35=8 (New, or Rejected with the reason in 58).
+    ///
+    /// The HL call is awaited inline, so this session reads nothing else meanwhile
+    /// (about a second). Fine for one client in the MVP.
+    async fn on_new_order(&mut self, msg: &Message) -> anyhow::Result<()> {
+        let o = match NewOrder::from_fix(msg) {
+            Ok(o) => o,
+            Err(text) => {
+                warn!("rejecting 35=D: {text}");
+                return self.send(order::exec_rejected(&Echo::from_fix(msg), &text)).await;
+            }
+        };
+        if self.orders.contains_key(&o.cl_ord_id) {
+            let text = format!("duplicate ClOrdID {}", o.cl_ord_id);
+            return self.send(order::exec_rejected(&Echo::from_order(&o), &text)).await;
+        }
+
+        let cloid = Uuid::new_v4();
+        self.orders.insert(o.cl_ord_id.clone(), OrderEntry { cloid, hl_oid: None });
+        info!("placing {} {:?} {} @ {} {:?} (cloid {cloid})", o.symbol, o.side, o.qty_str, o.price, o.tif);
+
+        let report = match self.adapter.place(&o, cloid).await {
+            PlaceResult::Accepted { oid, filled_immediately } => {
+                if filled_immediately {
+                    // MVP reports New only; fill reports come after the demo.
+                    warn!("HL filled {} immediately (oid {oid}); reporting New only", o.cl_ord_id);
+                }
+                if let Some(entry) = self.orders.get_mut(&o.cl_ord_id) {
+                    entry.hl_oid = Some(oid);
+                }
+                order::exec_new(&Echo::from_order(&o), oid)
+            }
+            PlaceResult::Rejected(text) => {
+                warn!("HL rejected {}: {text}", o.cl_ord_id);
+                order::exec_rejected(&Echo::from_order(&o), &text)
+            }
+        };
+        self.send(report).await
     }
 
     async fn on_logon(&mut self, msg: Message) -> anyhow::Result<Next> {
