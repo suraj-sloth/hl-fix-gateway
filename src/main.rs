@@ -1,3 +1,5 @@
+mod codec;
+
 use tokio::net::TcpListener;
 use tracing::info;
 
