@@ -1,4 +1,4 @@
-# hl-fix-gateway
+# Hyperliquid FIX Gateway for Institutional Trading
 
 FIX 4.4 order-entry gateway for [Hyperliquid](https://hyperliquid.xyz), in Rust.
 A FIX client sends `35=D`, the gateway places the order on Hyperliquid **testnet**, and replies with a `35=8` ExecutionReport (New, or Rejected with the exchange error in tag 58).
