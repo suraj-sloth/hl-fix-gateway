@@ -19,10 +19,17 @@ use crate::order::{NewOrder, Side, Tif};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlaceResult {
-    /// HL accepted it: resting on the book, or filled immediately.
-    Accepted { oid: u64, filled_immediately: bool },
+    /// HL accepted it: resting on the book (`fill: None`), or filled on arrival.
+    Accepted { oid: u64, fill: Option<Fill> },
     /// HL (or the network / signing) refused it. Goes into tag 58.
     Rejected(String),
+}
+
+/// An immediate fill as HL reports it: total size and average price, as strings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fill {
+    pub qty: String,
+    pub avg_px: String,
 }
 
 pub enum Adapter {
@@ -58,9 +65,11 @@ impl Adapter {
 
     pub async fn place(&self, o: &NewOrder, cloid: Uuid) -> PlaceResult {
         match self {
+            // Mock: GTC/ALO rest; IOC fills in full at the limit price.
             Adapter::Mock(next) => PlaceResult::Accepted {
                 oid: next.fetch_add(1, Ordering::Relaxed),
-                filled_immediately: false,
+                fill: (o.tif == Tif::Ioc)
+                    .then(|| Fill { qty: o.qty_str.clone(), avg_px: o.price.to_string() }),
             },
             Adapter::Hl(client) => place_hl(client, o, cloid).await,
         }
@@ -99,10 +108,10 @@ fn map_response(resp: ExchangeResponseStatus) -> PlaceResult {
     let status = ok.data.and_then(|d| d.statuses.into_iter().next());
     match status {
         Some(ExchangeDataStatus::Resting(r)) => {
-            PlaceResult::Accepted { oid: r.oid, filled_immediately: false }
+            PlaceResult::Accepted { oid: r.oid, fill: None }
         }
         Some(ExchangeDataStatus::Filled(f)) => {
-            PlaceResult::Accepted { oid: f.oid, filled_immediately: true }
+            PlaceResult::Accepted { oid: f.oid, fill: Some(Fill { qty: f.total_sz, avg_px: f.avg_px }) }
         }
         Some(ExchangeDataStatus::Error(e)) => PlaceResult::Rejected(e),
         other => PlaceResult::Rejected(format!("unexpected HL status: {other:?}")),
@@ -120,13 +129,14 @@ mod tests {
     #[test]
     fn resting_is_accepted() {
         let r = map(r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":77738308}}]}}}"#);
-        assert_eq!(r, PlaceResult::Accepted { oid: 77738308, filled_immediately: false });
+        assert_eq!(r, PlaceResult::Accepted { oid: 77738308, fill: None });
     }
 
     #[test]
-    fn filled_is_accepted_and_flagged() {
+    fn filled_is_accepted_with_size_and_price() {
         let r = map(r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"filled":{"totalSz":"0.02","avgPx":"1891.4","oid":77747314}}]}}}"#);
-        assert_eq!(r, PlaceResult::Accepted { oid: 77747314, filled_immediately: true });
+        let fill = Fill { qty: "0.02".into(), avg_px: "1891.4".into() };
+        assert_eq!(r, PlaceResult::Accepted { oid: 77747314, fill: Some(fill) });
     }
 
     #[test]

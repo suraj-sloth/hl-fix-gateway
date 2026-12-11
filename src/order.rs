@@ -114,29 +114,58 @@ impl<'a> Echo<'a> {
     }
 }
 
-fn exec_report(e: &Echo, order_id: &str, exec_type: &str, cum_qty: &str, leaves: &str) -> Message {
+struct Qtys<'a> {
+    cum: &'a str,
+    leaves: &'a str,
+    avg_px: &'a str,
+}
+
+fn exec_report(e: &Echo, order_id: &str, exec_type: &str, ord_status: &str, q: Qtys) -> Message {
     Message::new("8")
         .with(37, order_id)
         .with(11, e.cl_ord_id)
         .with(17, next_exec_id())
         .with(150, exec_type)
-        .with(39, exec_type) // MVP: New->New, Rejected->Rejected share the code
+        .with(39, ord_status)
         .with(55, e.symbol)
         .with(54, e.side)
         .with(38, e.qty)
-        .with(151, leaves)
-        .with(14, cum_qty)
-        .with(6, 0)
+        .with(151, q.leaves)
+        .with(14, q.cum)
+        .with(6, q.avg_px)
 }
 
 /// 150=0 / 39=0: HL accepted the order. 37 = HL oid.
 pub fn exec_new(e: &Echo, hl_oid: u64) -> Message {
-    exec_report(e, &hl_oid.to_string(), "0", "0", e.qty)
+    exec_report(e, &hl_oid.to_string(), "0", "0", Qtys { cum: "0", leaves: e.qty, avg_px: "0" })
 }
 
 /// 150=8 / 39=8 with the reason in 58. 37=NONE (no HL oid exists).
 pub fn exec_rejected(e: &Echo, text: &str) -> Message {
-    exec_report(e, "NONE", "8", "0", "0").with(58, text)
+    exec_report(e, "NONE", "8", "8", Qtys { cum: "0", leaves: "0", avg_px: "0" }).with(58, text)
+}
+
+/// `a - b` for decimal strings, without float noise like 0.00030000000000000003.
+fn qty_minus(a: &str, b: &str) -> String {
+    let d = a.parse::<f64>().unwrap_or(0.0) - b.parse::<f64>().unwrap_or(0.0);
+    let s = format!("{:.8}", d.max(0.0));
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() { "0".into() } else { s.into() }
+}
+
+/// 150=F Trade for one immediate fill of `fill_qty` at `fill_px` (HL's avgPx).
+/// OrdStatus 2=Filled if nothing is left, else 1=PartiallyFilled.
+pub fn exec_fill(e: &Echo, hl_oid: u64, fill_qty: &str, fill_px: &str) -> Message {
+    let leaves = qty_minus(e.qty, fill_qty);
+    let status = if leaves == "0" { "2" } else { "1" };
+    let q = Qtys { cum: fill_qty, leaves: &leaves, avg_px: fill_px };
+    exec_report(e, &hl_oid.to_string(), "F", status, q).with(32, fill_qty).with(31, fill_px)
+}
+
+/// 150=4 / 39=4: the unfilled rest of an IOC is gone. Keeps CumQty/AvgPx of what did fill.
+pub fn exec_canceled(e: &Echo, hl_oid: u64, cum_qty: &str, avg_px: &str, text: &str) -> Message {
+    let q = Qtys { cum: cum_qty, leaves: "0", avg_px };
+    exec_report(e, &hl_oid.to_string(), "4", "4", q).with(58, text)
 }
 
 #[cfg(test)]
@@ -199,5 +228,26 @@ mod tests {
         assert_eq!(r.get(150), Some("0"));
         assert_eq!(r.get(151), Some("0.001"));
         assert_ne!(r.get(17), exec_new(&Echo::from_order(&o), 42).get(17)); // unique ExecID
+    }
+
+    #[test]
+    fn full_fill_is_filled() {
+        let o = NewOrder::from_fix(&nos()).unwrap();
+        let r = exec_fill(&Echo::from_order(&o), 42, "0.001", "45010.5");
+        assert_eq!(r.get(150), Some("F"));
+        assert_eq!(r.get(39), Some("2"));
+        assert_eq!(r.get(14), Some("0.001"));
+        assert_eq!(r.get(151), Some("0"));
+        assert_eq!(r.get(32), Some("0.001"));
+        assert_eq!(r.get(31), Some("45010.5"));
+        assert_eq!(r.get(6), Some("45010.5"));
+    }
+
+    #[test]
+    fn partial_fill_leaves_exact_remainder() {
+        let o = NewOrder::from_fix(&nos()).unwrap();
+        let r = exec_fill(&Echo::from_order(&o), 42, "0.0007", "45000");
+        assert_eq!(r.get(39), Some("1"));
+        assert_eq!(r.get(151), Some("0.0003"));
     }
 }

@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::codec::{self, Message};
 use crate::hl::{Adapter, PlaceResult};
-use crate::order::{self, Echo, NewOrder};
+use crate::order::{self, Echo, NewOrder, Tif};
 
 /// A session ID as plain strings, so it can cross threads.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -130,15 +130,17 @@ struct OrderEntry {
     hl_oid: Option<u64>,
 }
 
-/// Processes 35=D one at a time: HL order -> 35=8 (New, or Rejected with 58).
+/// Processes 35=D one at a time: HL order -> 35=8 (New [+ Trade], or Rejected with 58).
 pub async fn order_worker(mut rx: mpsc::UnboundedReceiver<Inbound>, adapter: &Adapter) {
     let mut orders: HashMap<SessionKey, HashMap<String, OrderEntry>> = HashMap::new();
 
     while let Some(Inbound { session, msg }) = rx.recv().await {
         info!("<- {msg}");
-        let report = handle_new_order(&msg, orders.entry(session.clone()).or_default(), adapter).await;
-        if let Err(e) = send(&session, &report) {
-            warn!("could not send 35=8: {e:#}");
+        let reports = handle_new_order(&msg, orders.entry(session.clone()).or_default(), adapter).await;
+        for report in &reports {
+            if let Err(e) = send(&session, report) {
+                warn!("could not send 35=8: {e:#}");
+            }
         }
     }
 }
@@ -147,17 +149,17 @@ async fn handle_new_order(
     msg: &Message,
     orders: &mut HashMap<String, OrderEntry>,
     adapter: &Adapter,
-) -> Message {
+) -> Vec<Message> {
     let o = match NewOrder::from_fix(msg) {
         Ok(o) => o,
         Err(text) => {
             warn!("rejecting 35=D: {text}");
-            return order::exec_rejected(&Echo::from_fix(msg), &text);
+            return vec![order::exec_rejected(&Echo::from_fix(msg), &text)];
         }
     };
     if orders.contains_key(&o.cl_ord_id) {
         let text = format!("duplicate ClOrdID {}", o.cl_ord_id);
-        return order::exec_rejected(&Echo::from_order(&o), &text);
+        return vec![order::exec_rejected(&Echo::from_order(&o), &text)];
     }
 
     let cloid = Uuid::new_v4();
@@ -165,19 +167,27 @@ async fn handle_new_order(
     info!("placing {} {:?} {} @ {} {:?} (cloid {cloid})", o.symbol, o.side, o.qty_str, o.price, o.tif);
 
     match adapter.place(&o, cloid).await {
-        PlaceResult::Accepted { oid, filled_immediately } => {
-            if filled_immediately {
-                // MVP reports New only; fill reports come after the demo.
-                warn!("HL filled {} immediately (oid {oid}); reporting New only", o.cl_ord_id);
-            }
+        PlaceResult::Accepted { oid, fill } => {
             if let Some(entry) = orders.get_mut(&o.cl_ord_id) {
                 entry.hl_oid = Some(oid);
             }
-            order::exec_new(&Echo::from_order(&o), oid)
+            let echo = Echo::from_order(&o);
+            let mut reports = vec![order::exec_new(&echo, oid)];
+            if let Some(f) = fill {
+                info!("HL filled {} {} @ {} (oid {oid})", o.cl_ord_id, f.qty, f.avg_px);
+                let trade = order::exec_fill(&echo, oid, &f.qty, &f.avg_px);
+                let partial = trade.get(39) == Some("1");
+                reports.push(trade);
+                if partial && o.tif == Tif::Ioc {
+                    let text = "IOC remainder canceled";
+                    reports.push(order::exec_canceled(&echo, oid, &f.qty, &f.avg_px, text));
+                }
+            }
+            reports
         }
         PlaceResult::Rejected(text) => {
             warn!("HL rejected {}: {text}", o.cl_ord_id);
-            order::exec_rejected(&Echo::from_order(&o), &text)
+            vec![order::exec_rejected(&Echo::from_order(&o), &text)]
         }
     }
 }

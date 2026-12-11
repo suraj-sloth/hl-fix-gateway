@@ -7,6 +7,7 @@ prints every message that comes back for --wait seconds, then logs out.
     python3 scripts/fix_client.py                      # BTC buy 0.001, 10% under testnet mid
     python3 scripts/fix_client.py --price 1000         # explicit limit price
     python3 scripts/fix_client.py --qty 0.00001        # too small: expect 35=8 Rejected
+    python3 scripts/fix_client.py --fill               # IOC 3% through mid: expect New, then Filled
 """
 
 import argparse
@@ -84,9 +85,14 @@ def hl_price(px):
 def describe(msg):
     d = dict(msg)
     if d.get("35") == "8":
-        exec_type = {"0": "New", "8": "Rejected", "F": "Trade"}.get(d.get("150"), d.get("150"))
-        line = f"   ExecutionReport: ExecType={exec_type} OrdStatus={d.get('39')} " \
+        exec_type = {"0": "New", "4": "Canceled", "8": "Rejected", "F": "Trade"}.get(d.get("150"), d.get("150"))
+        status = {"0": "New", "1": "PartiallyFilled", "2": "Filled", "4": "Canceled",
+                  "8": "Rejected"}.get(d.get("39"), d.get("39"))
+        line = f"   ExecutionReport: ExecType={exec_type} OrdStatus={status} " \
                f"ClOrdID={d.get('11')} OrderID={d.get('37')}"
+        if d.get("150") == "F":
+            line += f" LastQty={d.get('32')} LastPx={d.get('31')} CumQty={d.get('14')} " \
+                    f"LeavesQty={d.get('151')} AvgPx={d.get('6')}"
         if "58" in d:
             line += f" Text={d['58']!r}"
         print(line)
@@ -103,14 +109,19 @@ def main():
     ap.add_argument("--qty", default="0.001")
     ap.add_argument("--price", help="limit price; default 10%% away from testnet mid")
     ap.add_argument("--tif", choices=["1", "3"], default="1", help="1=GTC, 3=IOC")
+    ap.add_argument("--fill", action="store_true",
+                    help="marketable IOC: price 3%% through mid so it fills now")
     ap.add_argument("--wait", type=float, default=10, help="seconds to wait for replies")
     a = ap.parse_args()
+    if a.fill:
+        a.tif = "3"
 
     price = a.price
     if price is None:
         try:
             mid = testnet_mid(a.symbol)
-            price = hl_price(mid * (0.9 if a.side == "buy" else 1.1))
+            away = 1.03 if a.fill else 0.9  # --fill crosses the spread, default stays passive
+            price = hl_price(mid * (away if a.side == "buy" else 2 - away))
             print(f"-- testnet {a.symbol} mid {mid}, using limit {price}")
         except Exception as e:
             sys.exit(f"could not fetch testnet mid ({e}); pass --price")
